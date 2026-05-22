@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -11,6 +12,7 @@ from aiogram.types import CallbackQuery, Message, User
 from charts import build_team_progress_chart, chart_photo
 from context import get_screen, set_screen
 from database import (
+    DayEntry,
     fill_all_missed_days,
     get_entry,
     get_registered_users,
@@ -20,10 +22,12 @@ from database import (
 from keyboards import chart_nav_keyboard, main_menu_keyboard, time_prompt_keyboard
 from texts import format_user_stats
 from time_format import (
+    REST_INPUT_HINT,
     TIME_INPUT_HINT,
     duration_to_hours,
     format_duration,
     format_duration_clock,
+    parse_rest_input,
     parse_time_input,
 )
 from timezone_utils import today_local
@@ -31,13 +35,9 @@ from timezone_utils import today_local
 router = Router()
 
 WELCOME_TEXT = (
-    "Привет! Бот для совместного отслеживания IT-обучения.\n\n"
-    "<b>✅отметить</b> — зафиксировать время за <b>сегодня</b> "
-    "(формат <code>7:30</code>)\n"
-    "<b>📊 Статистика</b> — ваши цифры, прогресс всех участников "
-    "и общий график по дням\n\n"
-    "Пропущенные прошлые дни считаются как 0. "
-    "Данные видны всем, кто нажал /start"
+    "Привет! Это бот прогресса в IT-обучении.\n\n"
+    "<b>✅отметить</b> — записать время за сегодня (ЧЧ:ММ)\n"
+    "<b>📊 Статистика</b> — ваши показатели, общий прогресс и график"
 )
 
 UNEXPECTED_TEXT_MSG = (
@@ -48,6 +48,28 @@ UNEXPECTED_TEXT_MSG = (
 
 class LogTime(StatesGroup):
     waiting_time = State()
+
+
+_EXPIRED_CALLBACK_MARKERS = (
+    "query is too old",
+    "query id is invalid",
+    "response timeout expired",
+)
+
+
+async def safe_callback_answer(
+    callback: CallbackQuery,
+    text: str | None = None,
+    *,
+    show_alert: bool = False,
+) -> None:
+    """Снимает «часики»; устаревшие callback после перезапуска бота не падают."""
+    try:
+        await callback.answer(text, show_alert=show_alert)
+    except TelegramBadRequest as exc:
+        msg = (exc.message or "").lower()
+        if not any(marker in msg for marker in _EXPIRED_CALLBACK_MARKERS):
+            raise
 
 
 def display_name_from_user(user: User) -> str:
@@ -93,17 +115,25 @@ async def send_full_statistics(message: Message, user_id: int) -> None:
     await send_team_chart(message, today.year, today.month)
 
 
-def time_prompt_text(today: dt.date, existing_hours: float | None = None) -> str:
+def time_prompt_text(today: dt.date, existing: DayEntry | None = None) -> str:
     date_label = today.strftime("%d.%m.%Y")
     text = (
         f"📅 Сегодня: <b>{date_label}</b>\n\n"
-        f"Введите время, потраченное на IT:\n{TIME_INPUT_HINT}"
+        f"Введите время, потраченное на IT:\n{TIME_INPUT_HINT}\n\n"
+        f"{REST_INPUT_HINT}"
     )
-    if existing_hours is not None:
-        text += (
-            f"\n\nСейчас записано: <b>{format_duration(existing_hours)}</b> "
-            f"(<code>{format_duration_clock(existing_hours)}</code>) — можно обновить."
-        )
+    if existing is not None:
+        if existing.is_rest:
+            text += (
+                "\n\nСейчас: <b>день отдыха</b> — можно изменить "
+                "(время или снова «отдых»)."
+            )
+        elif existing.hours > 0:
+            text += (
+                f"\n\nСейчас записано: <b>{format_duration(existing.hours)}</b> "
+                f"(<code>{format_duration_clock(existing.hours)}</code>) "
+                "— можно обновить."
+            )
     return text
 
 
@@ -193,22 +223,22 @@ async def cmd_stats(message: Message) -> None:
 
 @router.callback_query(F.data == "menu:home")
 async def menu_home(callback: CallbackQuery, state: FSMContext) -> None:
+    await safe_callback_answer(callback)
     user_id = await ensure_user_callback(callback)
     if user_id is None:
         return
     await state.clear()
     set_screen(user_id, "menu")
-    await callback.answer()
     if callback.message:
         await show_main_menu(callback.message)
 
 
 @router.callback_query(F.data == "menu:log")
 async def menu_log(callback: CallbackQuery, state: FSMContext) -> None:
+    await safe_callback_answer(callback)
     user_id = await ensure_user_callback(callback)
     if user_id is None:
         return
-    await callback.answer()
     await state.clear()
     if callback.message:
         await ask_time_for_today(callback, state, user_id)
@@ -231,10 +261,23 @@ async def log_time_input(message: Message, state: FSMContext) -> None:
         )
         return
 
-    parsed = parse_time_input(message.text or "")
+    text = message.text or ""
+    name = display_name_from_user(message.from_user)
+
+    if parse_rest_input(text):
+        await upsert_entry(user_id, today, 0.0, name, is_rest=True)
+        await state.clear()
+        set_screen(user_id, "menu")
+        await message.answer(
+            f"✅ Готово! {today.strftime('%d.%m.%Y')}: <b>день отдыха</b>."
+        )
+        await send_team_chart(message, today.year, today.month)
+        return
+
+    parsed = parse_time_input(text)
     if parsed is None:
         await message.answer(
-            f"Не удалось разобрать время.\n\n{TIME_INPUT_HINT}",
+            f"Не удалось разобрать время.\n\n{TIME_INPUT_HINT}\n\n{REST_INPUT_HINT}",
             reply_markup=time_prompt_keyboard(),
         )
         return
@@ -242,8 +285,7 @@ async def log_time_input(message: Message, state: FSMContext) -> None:
     hours_int, minutes = parsed
     hours = duration_to_hours(hours_int, minutes)
 
-    name = display_name_from_user(message.from_user)
-    await upsert_entry(user_id, today, hours, name)
+    await upsert_entry(user_id, today, hours, name, is_rest=False)
     await state.clear()
     set_screen(user_id, "menu")
 
@@ -256,20 +298,20 @@ async def log_time_input(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "menu:stats")
 async def menu_stats(callback: CallbackQuery) -> None:
+    await safe_callback_answer(callback)
     user_id = await ensure_user_callback(callback)
     if user_id is None:
         return
-    await callback.answer()
     if callback.message:
         await send_full_statistics(callback.message, user_id)
 
 
 @router.callback_query(F.data.startswith("chart:nav:"))
 async def chart_nav(callback: CallbackQuery) -> None:
+    await safe_callback_answer(callback)
     viewer_id = await ensure_user_callback(callback)
     if viewer_id is None:
         return
-    await callback.answer()
 
     ym = callback.data.split(":")[-1]
     year, month = map(int, ym.split("-"))

@@ -3,12 +3,27 @@ from __future__ import annotations
 import calendar
 import datetime as dt
 from pathlib import Path
+from typing import NamedTuple
 
 import aiosqlite
 
 from timezone_utils import today_local
 
 DB_PATH = Path(__file__).resolve().parent / "progress.db"
+
+
+class DayEntry(NamedTuple):
+    hours: float
+    is_rest: bool
+
+
+async def _ensure_is_rest_column(db: aiosqlite.Connection) -> None:
+    cursor = await db.execute("PRAGMA table_info(entries)")
+    columns = {row[1] for row in await cursor.fetchall()}
+    if "is_rest" not in columns:
+        await db.execute(
+            "ALTER TABLE entries ADD COLUMN is_rest INTEGER NOT NULL DEFAULT 0"
+        )
 
 
 async def init_db() -> None:
@@ -30,10 +45,12 @@ async def init_db() -> None:
                 hours REAL NOT NULL,
                 display_name TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL,
+                is_rest INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (user_id, entry_date)
             )
             """
         )
+        await _ensure_is_rest_column(db)
         await db.commit()
 
 
@@ -79,31 +96,48 @@ async def upsert_entry(
     entry_date: dt.date,
     hours: float,
     display_name: str,
+    *,
+    is_rest: bool = False,
 ) -> None:
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
-            INSERT INTO entries (user_id, entry_date, hours, display_name, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO entries (
+                user_id, entry_date, hours, display_name, updated_at, is_rest
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, entry_date) DO UPDATE SET
                 hours = excluded.hours,
                 display_name = excluded.display_name,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                is_rest = excluded.is_rest
             """,
-            (user_id, entry_date.isoformat(), hours, display_name, now),
+            (
+                user_id,
+                entry_date.isoformat(),
+                hours,
+                display_name,
+                now,
+                int(is_rest),
+            ),
         )
         await db.commit()
 
 
-async def get_entry(user_id: int, entry_date: dt.date) -> float | None:
+async def get_entry(user_id: int, entry_date: dt.date) -> DayEntry | None:
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
-            "SELECT hours FROM entries WHERE user_id = ? AND entry_date = ?",
+            """
+            SELECT hours, is_rest FROM entries
+            WHERE user_id = ? AND entry_date = ?
+            """,
             (user_id, entry_date.isoformat()),
         )
         row = await cursor.fetchone()
-    return float(row[0]) if row else None
+    if not row:
+        return None
+    return DayEntry(float(row[0]), bool(row[1]))
 
 
 async def entry_exists(user_id: int, entry_date: dt.date) -> bool:
@@ -136,36 +170,48 @@ async def fill_all_missed_days() -> None:
 
 async def get_month_entries(
     user_id: int, year: int, month: int
-) -> dict[dt.date, float]:
+) -> dict[dt.date, DayEntry]:
     prefix = f"{year:04d}-{month:02d}-"
     async with aiosqlite.connect(DB_PATH) as db:
         cursor = await db.execute(
             """
-            SELECT entry_date, hours FROM entries
+            SELECT entry_date, hours, is_rest FROM entries
             WHERE user_id = ? AND entry_date LIKE ?
             """,
             (user_id, f"{prefix}%"),
         )
         rows = await cursor.fetchall()
 
-    result: dict[dt.date, float] = {}
-    for date_str, hours in rows:
-        result[dt.date.fromisoformat(date_str)] = float(hours)
+    result: dict[dt.date, DayEntry] = {}
+    for date_str, hours, is_rest in rows:
+        result[dt.date.fromisoformat(date_str)] = DayEntry(
+            float(hours), bool(is_rest)
+        )
     return result
 
 
 async def get_productive_streak(user_id: int) -> int:
-    """Подряд идущие продуктивные дни (hours > 0), считая назад от сегодня."""
+    """Подряд идущие продуктивные дни (hours > 0), считая назад от сегодня.
+
+    День отдыха не увеличивает серию и не прерывает её.
+    """
     today = today_local()
     day = today
-    today_hours = await get_entry(user_id, today)
-    if today_hours is None or today_hours <= 0:
+    today_entry = await get_entry(user_id, today)
+    if today_entry is None:
+        day = today - dt.timedelta(days=1)
+    elif not today_entry.is_rest and today_entry.hours <= 0:
         day = today - dt.timedelta(days=1)
 
     streak = 0
     while day.year >= 2020:
-        hours = await get_entry(user_id, day)
-        if hours is None or hours <= 0:
+        entry = await get_entry(user_id, day)
+        if entry is None:
+            break
+        if entry.is_rest:
+            day -= dt.timedelta(days=1)
+            continue
+        if entry.hours <= 0:
             break
         streak += 1
         day -= dt.timedelta(days=1)

@@ -30,8 +30,15 @@ def format_day_detail(
     entry_date: dt.date,
     hours: float | None,
     owner_name: str,
+    *,
+    is_rest: bool = False,
 ) -> str:
     date_label = entry_date.strftime("%d.%m.%Y")
+    if is_rest:
+        return (
+            f"<b>{owner_name}</b> · {date_label}\n"
+            "Отмечен <b>день отдыха</b>."
+        )
     if hours is None or hours <= 0:
         return (
             f"<b>{owner_name}</b> · {date_label}\n"

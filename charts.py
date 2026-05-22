@@ -15,6 +15,7 @@ import numpy as np
 from matplotlib.patches import Patch
 
 from database import (
+    DayEntry,
     fill_missed_days_for_month,
     get_display_name,
     get_month_entries,
@@ -27,17 +28,51 @@ if TYPE_CHECKING:
     from aiogram.types import BufferedInputFile
 
 USER_COLORS = ("#5B8DEF", "#E85D4E", "#3CB371", "#F4A460", "#9B59B6", "#1ABC9C")
+EMPTY_COLOR = "#D8DEE9"
+PRODUCTIVE_COLOR = "#5B8DEF"
+HIGHLIGHT_COLOR = "#E85D4E"
+# Мягкий шалфейно-мятный — ассоциация с отдыхом и восстановлением
+REST_COLOR = "#73C6A8"
+REST_DISPLAY_HOURS = 24.0
 
 
-def _user_bar_color(base_color: str, hours: float) -> str | tuple:
-    """Цвет столбца: при 0 — светлый оттенок цвета участника, иначе основной."""
-    if hours > 0:
+def _entry_for_day(
+    entries: dict[dt.date, DayEntry], day: dt.date
+) -> DayEntry:
+    return entries.get(day, DayEntry(0.0, False))
+
+
+def _bar_display_height(entry: DayEntry) -> float:
+    if entry.is_rest:
+        return REST_DISPLAY_HOURS
+    return entry.hours
+
+
+def _user_bar_color(base_color: str, entry: DayEntry) -> str | tuple:
+    """Отдых — цвет восстановления; IT — цвет участника; пустой день — бледный."""
+    if entry.is_rest:
+        return REST_COLOR
+    if entry.hours > 0:
         return base_color
     return mcolors.to_rgba(base_color, alpha=0.22)
 
 
+def _day_bar_color(
+    entry: DayEntry,
+    *,
+    highlight: bool = False,
+) -> str:
+    if highlight:
+        return HIGHLIGHT_COLOR
+    if entry.is_rest:
+        return REST_COLOR
+    if entry.hours > 0:
+        return PRODUCTIVE_COLOR
+    return EMPTY_COLOR
+
+
 def _render_single_chart(
-    entries: dict[dt.date, float],
+    entries: dict[dt.date, DayEntry],
     title: str,
     year: int,
     month: int,
@@ -45,8 +80,10 @@ def _render_single_chart(
 ) -> bytes:
     _, last_day = calendar.monthrange(year, month)
     all_days = [dt.date(year, month, day) for day in range(1, last_day + 1)]
-    values = [entries.get(day, 0.0) for day in all_days]
-    total_month = sum(values)
+    day_entries = [_entry_for_day(entries, day) for day in all_days]
+    total_month = sum(e.hours for e in day_entries)
+    values = [_bar_display_height(e) for e in day_entries]
+    max_value = max(values) if values else 1.0
 
     fig, ax = plt.subplots(figsize=(max(12, last_day * 0.38), 5.5))
     fig.patch.set_facecolor("#FAFAFA")
@@ -54,9 +91,10 @@ def _render_single_chart(
 
     day_numbers = list(range(1, last_day + 1))
     colors = [
-        "#E85D4E"
-        if highlight and day == highlight
-        else ("#5B8DEF" if values[i] > 0 else "#D8DEE9")
+        _day_bar_color(
+            day_entries[i],
+            highlight=bool(highlight and day == highlight),
+        )
         for i, day in enumerate(all_days)
     ]
 
@@ -66,23 +104,29 @@ def _render_single_chart(
     ax.set_xlim(0.4, last_day + 0.6)
     ax.set_xticks(day_numbers)
     ax.set_xticklabels(day_numbers, fontsize=8)
-    max_value = max(values) if any(v > 0 for v in values) else 1
-    ax.set_ylim(0, max_value * 1.3)
+    ax.set_ylim(0, max(max_value * 1.3, REST_DISPLAY_HOURS * 1.08))
     ax.grid(axis="y", linestyle="--", alpha=0.35)
 
-    for bar, day, hours in zip(bars, all_days, values):
-        if hours <= 0:
+    for bar, day, entry in zip(bars, all_days, day_entries):
+        if entry.is_rest or entry.hours <= 0:
             continue
         ax.text(
             bar.get_x() + bar.get_width() / 2,
             bar.get_height(),
-            format_duration_clock(hours),
+            format_duration_clock(entry.hours),
             ha="center",
             va="bottom",
             fontsize=8,
             fontweight="bold",
             color="#222222",
         )
+
+    legend_handles = [
+        Patch(facecolor=PRODUCTIVE_COLOR, edgecolor="white", label="IT"),
+        Patch(facecolor=REST_COLOR, edgecolor="white", label="отдых"),
+        Patch(facecolor=EMPTY_COLOR, edgecolor="white", label="нет записи"),
+    ]
+    ax.legend(handles=legend_handles, loc="upper right", fontsize=8, framealpha=0.9)
 
     ax.set_title(title, fontsize=13, fontweight="bold", pad=12)
     month_total = (
@@ -101,7 +145,7 @@ def _render_single_chart(
 
 
 def _render_team_chart(
-    users_series: list[tuple[str, dict[dt.date, float]]],
+    users_series: list[tuple[str, dict[dt.date, DayEntry]]],
     title: str,
     year: int,
     month: int,
@@ -117,16 +161,22 @@ def _render_team_chart(
 
     group_width = 0.82
     bar_width = group_width / max(n_users, 1)
+
+    all_day_entries = [
+        [_entry_for_day(entries, day) for day in all_days]
+        for _name, entries in users_series
+    ]
     max_value = 0.0
 
     for idx, (name, entries) in enumerate(users_series):
-        values = [entries.get(day, 0.0) for day in all_days]
+        day_entries = all_day_entries[idx]
+        values = [_bar_display_height(e) for e in day_entries]
         max_value = max(max_value, max(values) if values else 0.0)
         offset = (idx - (n_users - 1) / 2) * bar_width
         x = day_numbers + offset
         base_color = USER_COLORS[idx % len(USER_COLORS)]
 
-        bar_colors = [_user_bar_color(base_color, h) for h in values]
+        bar_colors = [_user_bar_color(base_color, e) for e in day_entries]
 
         bars = ax.bar(
             x,
@@ -137,13 +187,13 @@ def _render_team_chart(
             linewidth=0.6,
         )
 
-        for bar, hours in zip(bars, values):
-            if hours <= 0:
+        for bar, entry in zip(bars, day_entries):
+            if entry.is_rest or entry.hours <= 0:
                 continue
             ax.text(
                 bar.get_x() + bar.get_width() / 2,
                 bar.get_height(),
-                format_duration_clock(hours),
+                format_duration_clock(entry.hours),
                 ha="center",
                 va="bottom",
                 fontsize=7,
@@ -156,9 +206,11 @@ def _render_team_chart(
     ax.set_xlim(0.4, last_day + 0.6)
     ax.set_xticks(day_numbers)
     ax.set_xticklabels([str(d) for d in day_numbers], fontsize=8)
-    ax.set_ylim(0, (max_value * 1.35) if max_value > 0 else 1)
+    y_top = max(max_value * 1.35, REST_DISPLAY_HOURS * 1.08)
+    ax.set_ylim(0, y_top)
     ax.grid(axis="y", linestyle="--", alpha=0.35)
-    legend_handles = [
+
+    user_handles = [
         Patch(
             facecolor=USER_COLORS[idx % len(USER_COLORS)],
             edgecolor=USER_COLORS[idx % len(USER_COLORS)],
@@ -166,11 +218,17 @@ def _render_team_chart(
         )
         for idx, (name, _) in enumerate(users_series)
     ]
-    ax.legend(handles=legend_handles, loc="upper right", fontsize=9, framealpha=0.9)
+    rest_handle = Patch(facecolor=REST_COLOR, edgecolor=REST_COLOR, label="отдых")
+    ax.legend(
+        handles=user_handles + [rest_handle],
+        loc="upper right",
+        fontsize=9,
+        framealpha=0.9,
+    )
     ax.set_title(title, fontsize=13, fontweight="bold", pad=12)
 
     totals = [
-        f"{name}: {format_duration(sum(entries.get(d, 0) for d in all_days))}"
+        f"{name}: {format_duration(sum(_entry_for_day(entries, d).hours for d in all_days))}"
         for name, entries in users_series
     ]
     fig.text(0.5, 0.02, " · ".join(totals), ha="center", fontsize=9, color="#444444")
@@ -185,8 +243,8 @@ def _render_team_chart(
 
 async def _load_users_month_data(
     year: int, month: int,
-) -> list[tuple[int, str, dict[dt.date, float]]]:
-    result: list[tuple[int, str, dict[dt.date, float]]] = []
+) -> list[tuple[int, str, dict[dt.date, DayEntry]]]:
+    result: list[tuple[int, str, dict[dt.date, DayEntry]]] = []
     for user_id, name in await get_registered_users():
         display = await get_display_name(user_id) or name
         await fill_missed_days_for_month(user_id, display, year, month)
@@ -227,10 +285,17 @@ async def build_progress_chart(
 
     if highlight and highlight in entries:
         day_label = highlight.strftime("%d.%m.%Y")
+        entry = entries[highlight]
+        if entry.is_rest:
+            day_info = "<b>день отдыха</b>"
+        else:
+            day_info = (
+                f"<b>{format_duration(entry.hours)}</b> "
+                f"(<code>{format_duration_clock(entry.hours)}</code>)"
+            )
         caption = (
             f"📊 <b>{name}</b> · {MONTH_NAMES[month]} {year}\n"
-            f"Отмечено {day_label}: <b>{format_duration(entries[highlight])}</b> "
-            f"(<code>{format_duration_clock(entries[highlight])}</code>)"
+            f"Отмечено {day_label}: {day_info}"
         )
     else:
         caption = f"📊 <b>{name}</b> · {MONTH_NAMES[month]} {year}"
