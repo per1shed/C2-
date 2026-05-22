@@ -33,7 +33,7 @@ PRODUCTIVE_COLOR = "#5B8DEF"
 HIGHLIGHT_COLOR = "#E85D4E"
 # Мягкий шалфейно-мятный — ассоциация с отдыхом и восстановлением
 REST_COLOR = "#73C6A8"
-REST_DISPLAY_HOURS = 24.0
+REST_DISPLAY_HOURS = 8.0
 
 
 def _entry_for_day(
