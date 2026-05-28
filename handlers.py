@@ -38,7 +38,7 @@ router = Router()
 WELCOME_TEXT = (
     "Привет! Это бот прогресса в IT-обучении.\n\n"
     "<b>✅отметить</b> — записать время за сегодня (ЧЧ:ММ)\n"
-    "<b>📊 Статистика</b> — ваши показатели, общий прогресс и график"
+    "<b>📊 Статистика</b> — общий прогресс и график"
 )
 
 UNEXPECTED_TEXT_MSG = (
@@ -111,7 +111,6 @@ async def send_full_statistics(message: Message, user_id: int) -> None:
     today = today_local()
     set_screen(user_id, "stats", chart_year=today.year, chart_month=today.month)
 
-    await message.answer(await format_user_stats(user_id, heading="Ваша статистика"))
     await message.answer(await build_team_summary())
     await send_team_chart(message, today.year, today.month)
 
