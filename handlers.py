@@ -22,6 +22,7 @@ from database import (
 from keyboards import chart_nav_keyboard, main_menu_keyboard, time_prompt_keyboard
 from texts import format_user_stats
 from time_format import (
+    MAX_MINUTES_PER_DAY,
     REST_INPUT_HINT,
     TIME_INPUT_HINT,
     duration_to_hours,
@@ -132,7 +133,7 @@ def time_prompt_text(today: dt.date, existing: DayEntry | None = None) -> str:
             text += (
                 f"\n\nСейчас записано: <b>{format_duration(existing.hours)}</b> "
                 f"(<code>{format_duration_clock(existing.hours)}</code>) "
-                "— можно обновить."
+                "— новое время <b>добавится</b> к этой записи."
             )
     return text
 
@@ -283,16 +284,38 @@ async def log_time_input(message: Message, state: FSMContext) -> None:
         return
 
     hours_int, minutes = parsed
-    hours = duration_to_hours(hours_int, minutes)
+    added_hours = duration_to_hours(hours_int, minutes)
+    existing = await get_entry(user_id, today)
+    if existing is not None and not existing.is_rest:
+        hours = existing.hours + added_hours
+    else:
+        hours = added_hours
+
+    if round(hours * 60) > MAX_MINUTES_PER_DAY:
+        current = existing.hours if existing and not existing.is_rest else 0.0
+        await message.answer(
+            f"Сумма за день не может превышать 24 часа.\n"
+            f"Сейчас записано: <b>{format_duration(current)}</b>.",
+            reply_markup=time_prompt_keyboard(),
+        )
+        return
 
     await upsert_entry(user_id, today, hours, name, is_rest=False)
     await state.clear()
     set_screen(user_id, "menu")
 
-    await message.answer(
-        f"✅ Готово! {today.strftime('%d.%m.%Y')}: "
-        f"<b>{format_duration(hours)}</b> IT."
-    )
+    if existing is not None and not existing.is_rest and existing.hours > 0:
+        done_text = (
+            f"✅ Готово! {today.strftime('%d.%m.%Y')}: "
+            f"добавлено <b>{format_duration(added_hours)}</b>. "
+            f"Итого за день: <b>{format_duration(hours)}</b> IT."
+        )
+    else:
+        done_text = (
+            f"✅ Готово! {today.strftime('%d.%m.%Y')}: "
+            f"<b>{format_duration(hours)}</b> IT."
+        )
+    await message.answer(done_text)
     await send_team_chart(message, today.year, today.month)
 
 
