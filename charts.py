@@ -314,6 +314,32 @@ def _render_line_chart(
     return _save_fig(fig)
 
 
+def _render_team_sum_line_chart(
+    users_series: list[tuple[str, dict[dt.date, DayEntry]]],
+    title: str,
+    year: int,
+    month: int,
+) -> bytes:
+    days = _month_days(year, month)
+    hours = [
+        sum(_entry_for_day(entries, d).hours for _, entries in users_series)
+        for d in days
+    ]
+    x = np.arange(1, len(days) + 1)
+
+    fig, ax = plt.subplots(figsize=(11, 4))
+    _setup_hacker_axes(ax, title)
+    ax.fill_between(x, hours, alpha=0.12, color=NEON_CYAN, zorder=2)
+    ax.plot(x, hours, color=NEON_CYAN, linewidth=2, marker="o", markersize=4, zorder=3)
+    for xi, h in zip(x, hours):
+        if h > 0:
+            ax.plot(xi, h, "o", color=NEON_GREEN, markersize=7, alpha=0.35, zorder=3)
+    ax.set_xlabel("День", color=TEXT_COLOR)
+    ax.set_ylabel("Часы (суммарно)", color=TEXT_COLOR)
+    ax.set_xlim(0.5, len(days) + 0.5)
+    return _save_fig(fig)
+
+
 def _render_compare_chart(
     users_series: list[tuple[str, dict[dt.date, DayEntry]]],
     title: str,
@@ -387,20 +413,34 @@ def _render_types_donut(
     return _save_fig(fig)
 
 
-def _render_streak_chart(
+def _weekday_averages(
     entries: dict[dt.date, DayEntry],
-    title: str,
-    year: int,
-    month: int,
-) -> bytes:
-    days = _month_days(year, month)
-    fig, ax = plt.subplots(figsize=(11, 2.2))
+    days: list[dt.date],
+) -> list[float]:
+    totals = [0.0] * 7
+    counts = [0] * 7
+    for day in days:
+        entry = _entry_for_day(entries, day)
+        if entry.hours > 0 and not entry.is_rest:
+            totals[day.weekday()] += entry.hours
+            counts[day.weekday()] += 1
+    return [totals[i] / counts[i] if counts[i] else 0.0 for i in range(7)]
+
+
+def _draw_streak_row(
+    ax: plt.Axes,
+    entries: dict[dt.date, DayEntry],
+    days: list[dt.date],
+    *,
+    title: str | None = None,
+    title_color: str = TITLE_COLOR,
+) -> None:
     ax.set_facecolor(PANEL)
-    fig.patch.set_facecolor(BG)
-    ax.set_title(title, color=TITLE_COLOR, fontsize=12, fontweight="bold", pad=12)
     ax.set_xlim(-0.5, len(days) - 0.5)
     ax.set_ylim(-0.5, 0.5)
     ax.axis("off")
+    if title:
+        ax.set_title(title, color=title_color, fontsize=9, fontweight="bold", pad=4)
 
     for i, day in enumerate(days):
         entry = _entry_for_day(entries, day)
@@ -415,10 +455,55 @@ def _render_streak_chart(
         if i % max(1, len(days) // 10) == 0:
             ax.text(i, -0.75, str(day.day), ha="center", color=TEXT_COLOR, fontsize=7)
 
+
+def _render_streak_chart(
+    entries: dict[dt.date, DayEntry],
+    title: str,
+    year: int,
+    month: int,
+) -> bytes:
+    days = _month_days(year, month)
+    fig, ax = plt.subplots(figsize=(11, 2.2))
+    fig.patch.set_facecolor(BG)
+    ax.set_title(title, color=TITLE_COLOR, fontsize=12, fontweight="bold", pad=12)
+    _draw_streak_row(ax, entries, days)
+
     legend_y = -1.2
     ax.text(-0.5, legend_y, "● рабочий", color=NEON_GREEN, fontsize=8)
     ax.text(len(days) * 0.25, legend_y, "● отдых", color=REST_COLOR, fontsize=8)
     ax.text(len(days) * 0.55, legend_y, "● пропуск", color=EMPTY_COLOR, fontsize=8)
+    return _save_fig(fig)
+
+
+def _render_team_streak_chart(
+    users_series: list[tuple[str, dict[dt.date, DayEntry]]],
+    title: str,
+    year: int,
+    month: int,
+) -> bytes:
+    days = _month_days(year, month)
+    n_users = len(users_series)
+    fig_h = 1.6 * n_users + 0.8
+    fig, axes = plt.subplots(n_users, 1, figsize=(11, fig_h), squeeze=False)
+    fig.patch.set_facecolor(BG)
+    fig.suptitle(title, color=TITLE_COLOR, fontsize=11, fontweight="bold", y=0.98)
+
+    for idx, (name, entries) in enumerate(users_series):
+        _draw_streak_row(
+            axes[idx, 0],
+            entries,
+            days,
+            title=name,
+            title_color=USER_COLORS[idx % len(USER_COLORS)],
+        )
+
+    axes[-1, 0].text(
+        -0.5,
+        -1.2,
+        "● рабочий   ● отдых   ● пропуск",
+        color=TEXT_COLOR,
+        fontsize=8,
+    )
     return _save_fig(fig)
 
 
@@ -429,15 +514,7 @@ def _render_weekday_radar(
     month: int,
 ) -> bytes:
     days = _month_days(year, month)
-    totals = [0.0] * 7
-    counts = [0] * 7
-    for day in days:
-        entry = _entry_for_day(entries, day)
-        if entry.hours > 0 and not entry.is_rest:
-            totals[day.weekday()] += entry.hours
-            counts[day.weekday()] += 1
-
-    values = [totals[i] / counts[i] if counts[i] else 0 for i in range(7)]
+    values = _weekday_averages(entries, days)
     labels = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
     angles = np.linspace(0, 2 * np.pi, 7, endpoint=False).tolist()
     values_cycle = values + values[:1]
@@ -454,6 +531,45 @@ def _render_weekday_radar(
     ax.grid(color=GRID)
     ax.spines["polar"].set_color(GRID)
     ax.set_title(title, color=TITLE_COLOR, fontsize=12, fontweight="bold", pad=20)
+    return _save_fig(fig)
+
+
+def _render_team_weekday_radar(
+    users_series: list[tuple[str, dict[dt.date, DayEntry]]],
+    title: str,
+    year: int,
+    month: int,
+) -> bytes:
+    days = _month_days(year, month)
+    labels = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+    angles = np.linspace(0, 2 * np.pi, 7, endpoint=False).tolist()
+    angles_cycle = angles + angles[:1]
+
+    fig, ax = plt.subplots(figsize=(7, 7), subplot_kw=dict(polar=True))
+    ax.set_facecolor(PANEL)
+    fig.patch.set_facecolor(BG)
+
+    for idx, (name, entries) in enumerate(users_series):
+        values = _weekday_averages(entries, days)
+        values_cycle = values + values[:1]
+        color = USER_COLORS[idx % len(USER_COLORS)]
+        ax.plot(angles_cycle, values_cycle, color=color, linewidth=2, label=name)
+        ax.fill(angles_cycle, values_cycle, color=color, alpha=0.1)
+
+    ax.set_xticks(angles)
+    ax.set_xticklabels(labels, color=TEXT_COLOR, fontsize=9)
+    ax.tick_params(colors=TEXT_COLOR)
+    ax.grid(color=GRID)
+    ax.spines["polar"].set_color(GRID)
+    ax.set_title(title, color=TITLE_COLOR, fontsize=12, fontweight="bold", pad=20)
+    ax.legend(
+        loc="upper right",
+        bbox_to_anchor=(1.25, 1.1),
+        facecolor=PANEL,
+        edgecolor=GRID,
+        labelcolor=TEXT_COLOR,
+        fontsize=8,
+    )
     return _save_fig(fig)
 
 
@@ -567,14 +683,9 @@ async def build_chart(
             _render_team_heatmap, users_series, title, year, month
         )
     elif chart_type == "line":
-        if len(users_series) == 1:
-            png = await asyncio.to_thread(
-                _render_line_chart, users_series[0][1], title, year, month
-            )
-        else:
-            png = await asyncio.to_thread(
-                _render_compare_chart, users_series, title, year, month
-            )
+        png = await asyncio.to_thread(
+            _render_team_sum_line_chart, users_series, title, year, month
+        )
     elif chart_type == "compare":
         png = await asyncio.to_thread(
             _render_compare_chart, users_series, title, year, month
@@ -596,23 +707,13 @@ async def build_chart(
             _render_types_donut, combined, title, mode=types_mode
         )
     elif chart_type == "streak":
-        if len(users_series) == 1:
-            png = await asyncio.to_thread(
-                _render_streak_chart, users_series[0][1], title, year, month
-            )
-        else:
-            png = await asyncio.to_thread(
-                _render_team_heatmap, users_series, title, year, month
-            )
+        png = await asyncio.to_thread(
+            _render_team_streak_chart, users_series, title, year, month
+        )
     elif chart_type == "weekday":
-        if len(users_series) == 1:
-            png = await asyncio.to_thread(
-                _render_weekday_radar, users_series[0][1], title, year, month
-            )
-        else:
-            png = await asyncio.to_thread(
-                _render_compare_chart, users_series, title, year, month
-            )
+        png = await asyncio.to_thread(
+            _render_team_weekday_radar, users_series, title, year, month
+        )
     elif chart_type == "pulse":
         all_logs = []
         for uid, _, _ in users_data:
