@@ -9,9 +9,7 @@ MAX_MINUTES_PER_DAY = 24 * 60
 
 TIME_INPUT_HINT = "Формат: <b>ЧЧ:ММ</b>\nПример: <code>7:30</code>"
 
-REST_INPUT_HINT = (
-    "Или отправьте <b>отдых</b> — день будет отмечен как день отдыха."
-)
+REST_INPUT_HINT = ""
 
 REST_KEYWORD = "отдых"
 
